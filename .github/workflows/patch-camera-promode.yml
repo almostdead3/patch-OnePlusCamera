@@ -17,7 +17,7 @@ on:
         description: Extra contrast (off keeps the phone's own tone curve)
         type: choice
         options: [mild, medium, "off"]
-        default: mild
+        default: "off"
       brightness:
         description: Brightness of mild/medium contrast (ignored when contrast is off)
         type: choice
@@ -86,7 +86,7 @@ jobs:
           # Photo tuning, applied to every still capture.
           QUALITY = int(os.environ.get("JPEG_QUALITY") or 100)
           LIGHT_NR = (os.environ.get("NOISE_REDUCTION") or "light") == "light"
-          STRENGTH = {"off": 0.0, "mild": 0.15, "medium": 0.45}[os.environ.get("CONTRAST") or "mild"]
+          STRENGTH = {"off": 0.0, "mild": 0.15, "medium": 0.45}[os.environ.get("CONTRAST") or "off"]
           # Below 1.0 lifts shadows and midtones above the standard sRGB curve.
           LIFT = {"darker": 0.9, "normal": 0.78, "brighter": 0.66}[os.environ.get("BRIGHTNESS") or "normal"]
           BUILDER = "Landroid/hardware/camera2/CaptureRequest$Builder;"
