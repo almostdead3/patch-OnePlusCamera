@@ -1,0 +1,127 @@
+name: Patch OnePlus Camera
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download apktool
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/apktool.jar" https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+
+      - name: Patch the preview frame size
+        run: |
+          cat > "$RUNNER_TEMP/patch.py" <<'PY'
+          import pathlib, re, subprocess, sys, tempfile, zipfile
+
+          stock, apktool, out = sys.argv[1:4]
+          CLS = "Lcom/oneplus/camera/CameraImpl;"
+
+          # Stock asks for height 540 (720x540), which the Poco F1 camera rejects.
+          # Use 640x480 for 4:3, 1280x720 for 16:9, else the preview size.
+          BODY = f"""    .locals 4
+
+              sget-object v0, {CLS}->PROP_IS_SERVICE_MODE:Lcom/oneplus/base/PropertyKey;
+              invoke-virtual {{p0, v0}}, {CLS}->get(Lcom/oneplus/base/PropertyKey;)Ljava/lang/Object;
+              move-result-object v0
+              check-cast v0, Ljava/lang/Boolean;
+              invoke-virtual {{v0}}, Ljava/lang/Boolean;->booleanValue()Z
+              move-result v0
+              if-eqz v0, :normal
+              iget-object v0, p0, {CLS}->m_PreviewSize:Landroid/util/Size;
+              goto :store
+
+              :normal
+              invoke-virtual {{p1}}, Landroid/util/Size;->getWidth()I
+              move-result v0
+              invoke-virtual {{p1}}, Landroid/util/Size;->getHeight()I
+              move-result v1
+
+              mul-int/lit8 v2, v0, 0x3
+              mul-int/lit8 v3, v1, 0x4
+              if-ne v2, v3, :wide
+              const/16 v1, 0x280
+              const/16 v2, 0x1e0
+              goto :make
+
+              :wide
+              mul-int/lit8 v2, v0, 0x9
+              mul-int/lit8 v3, v1, 0x10
+              if-ne v2, v3, :other
+              const/16 v1, 0x500
+              const/16 v2, 0x2d0
+              goto :make
+
+              :other
+              move-object v0, p1
+              goto :store
+
+              :make
+              new-instance v0, Landroid/util/Size;
+              invoke-direct {{v0, v1, v2}}, Landroid/util/Size;-><init>(II)V
+
+              :store
+              iput-object v0, p0, {CLS}->m_PreviewCallbackBufferSize:Landroid/util/Size;
+              sget-object v1, {CLS}->PROP_PREVIEW_CALLBACK_BUFFER_SIZE:Lcom/oneplus/base/PropertyKey;
+              invoke-virtual {{p0, v1, v0}}, {CLS}->setReadOnly(Lcom/oneplus/base/PropertyKey;Ljava/lang/Object;)Z
+              return-void
+          """
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp = pathlib.Path(tmp)
+              run = lambda *a: subprocess.run(["java", "-jar", apktool, *a], check=True)
+              run("d", "-r", "-f", stock, "-o", str(tmp / "dec"))
+
+              found = list((tmp / "dec").glob("smali*/com/oneplus/camera/CameraImpl.smali"))
+              if len(found) != 1:
+                  sys.exit("CameraImpl.smali not found: different app version?")
+              text, count = re.subn(
+                  r"(\.method private updatePreviewCallbackBufferSize\(Landroid/util/Size;\)V\n)(.*?)(\.end method)",
+                  lambda m: m[1] + BODY + m[3], found[0].read_text(), flags=re.S)
+              if count != 1:
+                  sys.exit("updatePreviewCallbackBufferSize() not found")
+              found[0].write_text(text)
+
+              folder = found[0].relative_to(tmp / "dec").parts[0]
+              dex = "classes.dex" if folder == "smali" else folder.replace("smali_", "") + ".dex"
+              run("b", str(tmp / "dec"), "-o", str(tmp / "built.apk"))
+              new_dex = zipfile.ZipFile(tmp / "built.apk").read(dex)
+
+          # Swap only that dex into the stock APK; keep libraries aligned.
+          old = zipfile.ZipFile(stock)
+          with zipfile.ZipFile(out, "w") as z:
+              for i in old.infolist():
+                  data = new_dex if i.filename == dex else old.read(i)
+                  info = zipfile.ZipInfo(i.filename, i.date_time)
+                  info.compress_type = i.compress_type
+                  info.external_attr = i.external_attr
+                  if i.compress_type == zipfile.ZIP_STORED:
+                      align = 4096 if i.filename.endswith(".so") else 4
+                      pad = -(z.fp.tell() + 30 + len(i.filename.encode())) % align
+                      if pad:
+                          while pad < 4:
+                              pad += align
+                          info.extra = b"\x35\xd9" + (pad - 4).to_bytes(2, "little") + bytes(pad - 4)
+                  z.writestr(info, data)
+          print(f"Patched {dex}")
+          PY
+          mkdir -p out
+          python3 -I "$RUNNER_TEMP/patch.py" "$GITHUB_WORKSPACE/OnePlusCamera.apk" "$RUNNER_TEMP/apktool.jar" out/OnePlusCamera.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OnePlusCamera-patched
+          path: out/OnePlusCamera.apk
+          if-no-files-found: error
