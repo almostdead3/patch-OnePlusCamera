@@ -2,6 +2,22 @@ name: Patch OnePlus Camera Pro Mode
 
 on:
   workflow_dispatch:
+    inputs:
+      jpeg_quality:
+        description: JPEG quality (stock is 90)
+        type: choice
+        options: ["97", "100", "90"]
+        default: "97"
+      noise_reduction:
+        description: Noise reduction (light keeps more detail, more grain)
+        type: choice
+        options: [light, stock]
+        default: light
+      contrast:
+        description: Extra contrast (off keeps the phone's own tone curve)
+        type: choice
+        options: [mild, medium, "off"]
+        default: mild
 
 permissions:
   contents: read
@@ -21,10 +37,14 @@ jobs:
         run: |
           curl -fsSL -o "$RUNNER_TEMP/apktool.jar" https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
 
-      - name: Patch Pro mode and watermark
+      - name: Patch Pro mode, watermark and photo tuning
+        env:
+          JPEG_QUALITY: ${{ inputs.jpeg_quality }}
+          NOISE_REDUCTION: ${{ inputs.noise_reduction }}
+          CONTRAST: ${{ inputs.contrast }}
         run: |
           cat > "$RUNNER_TEMP/patch.py" <<'PY'
-          import pathlib, re, subprocess, sys, tempfile, zipfile
+          import os, pathlib, re, struct, subprocess, sys, tempfile, zipfile
 
           stock, apktool, out = sys.argv[1:4]
           CLS = "Lcom/oneplus/camera/CameraImpl;"
@@ -57,6 +77,50 @@ jobs:
 
           """
 
+          # Photo tuning, applied to every still capture.
+          QUALITY = int(os.environ.get("JPEG_QUALITY") or 97)
+          LIGHT_NR = (os.environ.get("NOISE_REDUCTION") or "light") == "light"
+          STRENGTH = {"off": 0.0, "mild": 0.15, "medium": 0.3}[os.environ.get("CONTRAST") or "mild"]
+          BUILDER = "Landroid/hardware/camera2/CaptureRequest$Builder;"
+          REQUEST = "Landroid/hardware/camera2/CaptureRequest;"
+          KEY = "Landroid/hardware/camera2/CaptureRequest$Key;"
+
+          def setting(key, value, box="Integer", kind="I"):
+              return f"""
+              sget-object v0, {REQUEST}->{key}:{KEY}
+              const/16 v1, {value}
+              invoke-static {{v1}}, Ljava/lang/{box};->valueOf({kind})Ljava/lang/{box};
+              move-result-object v1
+              invoke-virtual {{p0, v0, v1}}, {BUILDER}->set({KEY}Ljava/lang/Object;)V
+          """
+
+          def tuning():
+              code = setting("JPEG_QUALITY", QUALITY, "Byte", "B")
+              if LIGHT_NR:
+                  code += setting("NOISE_REDUCTION_MODE", 1)  # FAST
+              data = ""
+              if STRENGTH:
+                  # sRGB gamma with a gentle S-curve on top.
+                  values = []
+                  for n in range(32):
+                      x = (n / 31) ** 2
+                      y = 12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055
+                      y = (1 - STRENGTH) * y + STRENGTH * y * y * (3 - 2 * y)
+                      values += [x, min(1.0, max(0.0, y))]
+                  words = "".join(f"    0x{struct.unpack('>I', struct.pack('>f', v))[0]:08x}\n" for v in values)
+                  code += setting("TONEMAP_MODE", 0) + f"""
+              const/16 v1, {len(values)}
+              new-array v1, v1, [F
+              fill-array-data v1, :curve
+              new-instance v2, Landroid/hardware/camera2/params/TonemapCurve;
+              invoke-direct {{v2, v1, v1, v1}}, Landroid/hardware/camera2/params/TonemapCurve;-><init>([F[F[F)V
+              sget-object v0, {REQUEST}->TONEMAP_CURVE:{KEY}
+              invoke-virtual {{p0, v0, v2}}, {BUILDER}->set({KEY}Ljava/lang/Object;)V
+          """
+                  data = f"\n    :curve\n    .array-data 4\n{words}    .end array-data\n"
+              return (f".method private static applyPhotoTuning({BUILDER})V\n    .locals 3\n"
+                      f"{code}\n    return-void\n{data}.end method\n")
+
           with tempfile.TemporaryDirectory() as tmp:
               tmp = pathlib.Path(tmp)
               run = lambda *a: subprocess.run(["java", "-jar", apktool, *a], check=True)
@@ -88,6 +152,26 @@ jobs:
               patch(camera, ".method private startCaptureSession()Z", ANCHOR,
                     lambda m: m[1] + check(m[3]) + m[2])
 
+              # Photo tuning: run it just after the still capture's rotation is set,
+              # which is after the app has set its own JPEG quality.
+              patch(camera, ".method private captureInternal(I)Z",
+                    re.compile(r"(sget-object (v\d+), " + re.escape(REQUEST) + r"->JPEG_ORIENTATION:"
+                               r"[\s\S]*?invoke-virtual \{(v\d+), v\d+, v\d+\}, " + re.escape(BUILDER) +
+                               r"->set\([^\n]*\n)"),
+                    lambda m: m[1] + f"\n    invoke-static/range {{{m[3]} .. {m[3]}}}, {CLS}->applyPhotoTuning({BUILDER})V\n")
+              camera.write_text(camera.read_text() + "\n" + tuning())
+
+              # The watermark step re-saves the photo, so raise its quality too.
+              mark = list((tmp / "dec").glob("smali*/com/oneplus/media/WatermarkProcessTask.smali"))
+              if len(mark) != 1:
+                  sys.exit("WatermarkProcessTask.smali not found")
+              text, count = re.subn(
+                  r"(Bitmap\$CompressFormat;->JPEG:[^\n]*\n(?:\s*\.line \d+\n)?\s*const/16 v\d+, )0x5a\b",
+                  lambda m: m[1] + hex(QUALITY), mark[0].read_text())
+              if count != 1:
+                  sys.exit(f"expected 1 watermark quality, found {count}")
+              mark[0].write_text(text)
+
               # Fix 2: watermark. Android 11 ignores the app's media database
               # update, so the app thinks the photo is missing and deletes it.
               # Keep the photo and carry on as if the update had worked.
@@ -105,7 +189,11 @@ jobs:
                                r'invoke-virtual(?:/range)? \{[^}]*\}, Ljava/io/File;->delete\(\)Z'),
                     lambda m: m[1] + "goto/16 " + done[0])
 
-              changed = [dex_of(camera), dex_of(service)]
+              patch(service, ".method private processWatermark(",
+                    re.compile(r"(Bitmap\$CompressFormat;->JPEG:[^\n]*\n(?:\s*\.line \d+\n)?\s*const/16 v\d+, )0x5a\b"),
+                    lambda m: m[1] + hex(QUALITY))
+
+              changed = sorted({dex_of(camera), dex_of(service), dex_of(mark[0])})
               run("b", str(tmp / "dec"), "-o", str(tmp / "built.apk"))
               built = zipfile.ZipFile(tmp / "built.apk")
               new_dex = {name: built.read(name) for name in changed}
