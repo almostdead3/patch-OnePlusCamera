@@ -21,7 +21,7 @@ jobs:
         run: |
           curl -fsSL -o "$RUNNER_TEMP/apktool.jar" https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
 
-      - name: Patch Pro mode streams
+      - name: Patch Pro mode and watermark
         run: |
           cat > "$RUNNER_TEMP/patch.py" <<'PY'
           import pathlib, re, subprocess, sys, tempfile, zipfile
@@ -62,29 +62,59 @@ jobs:
               run = lambda *a: subprocess.run(["java", "-jar", apktool, *a], check=True)
               run("d", "-r", "-f", stock, "-o", str(tmp / "dec"))
 
-              found = list((tmp / "dec").glob("smali*/com/oneplus/camera/CameraImpl.smali"))
-              if len(found) != 1:
-                  sys.exit("CameraImpl.smali not found: different app version?")
-              text = found[0].read_text()
-              start = text.find(".method private startCaptureSession()Z")
-              end = text.find(".end method", start)
-              if start < 0 or end < 0:
-                  sys.exit("startCaptureSession() not found")
-              method, count = ANCHOR.subn(lambda m: m[1] + check(m[3]) + m[2], text[start:end])
-              if count != 1:
-                  sys.exit(f"expected 1 place to patch, found {count}")
-              found[0].write_text(text[:start] + method + text[end:])
+              def smali(name):
+                  found = list((tmp / "dec").glob(f"smali*/com/oneplus/camera/{name}.smali"))
+                  if len(found) != 1:
+                      sys.exit(f"{name}.smali not found: different app version?")
+                  return found[0]
 
-              folder = found[0].relative_to(tmp / "dec").parts[0]
-              dex = "classes.dex" if folder == "smali" else folder.replace("smali_", "") + ".dex"
+              def dex_of(path):
+                  folder = path.relative_to(tmp / "dec").parts[0]
+                  return "classes.dex" if folder == "smali" else folder.replace("smali_", "") + ".dex"
+
+              def patch(path, signature, regex, replacement):
+                  text = path.read_text()
+                  start = text.find(signature)
+                  end = text.find(".end method", start)
+                  if start < 0 or end < 0:
+                      sys.exit(f"{signature} not found")
+                  method, count = regex.subn(replacement, text[start:end])
+                  if count != 1:
+                      sys.exit(f"expected 1 place to patch in {signature}, found {count}")
+                  path.write_text(text[:start] + method + text[end:])
+
+              # Fix 1: Pro mode.
+              camera = smali("CameraImpl")
+              patch(camera, ".method private startCaptureSession()Z", ANCHOR,
+                    lambda m: m[1] + check(m[3]) + m[2])
+
+              # Fix 2: watermark. Android 11 ignores the app's media database
+              # update, so the app thinks the photo is missing and deletes it.
+              # Keep the photo and carry on as if the update had worked.
+              service = smali("OPPictureProcessService")
+              method = ".method private replaceProcessedPicture("
+              text = service.read_text()
+              body = text[text.find(method):]
+              body = body[:body.find(".end method")]
+              done = re.findall(r"if-gtz v\d+, (:cond_\w+)", body)
+              if len(done) != 1:
+                  sys.exit("watermark success path not found")
+              patch(service, method,
+                    re.compile(r'("replaceProcessedPicture\(\) - File not found in the media provider: "'
+                               r'(?:(?!->delete\(\)Z)[\s\S])*?)'
+                               r'invoke-virtual(?:/range)? \{[^}]*\}, Ljava/io/File;->delete\(\)Z'),
+                    lambda m: m[1] + "goto/16 " + done[0])
+
+              changed = [dex_of(camera), dex_of(service)]
               run("b", str(tmp / "dec"), "-o", str(tmp / "built.apk"))
-              new_dex = zipfile.ZipFile(tmp / "built.apk").read(dex)
+              built = zipfile.ZipFile(tmp / "built.apk")
+              new_dex = {name: built.read(name) for name in changed}
 
-          # Swap only that dex into the stock APK; keep libraries aligned.
+          # Swap only those dex files into the stock APK; keep libraries aligned.
           old = zipfile.ZipFile(stock)
           with zipfile.ZipFile(out, "w") as z:
               for i in old.infolist():
-                  data = new_dex if i.filename == dex else old.read(i)
+                  data = new_dex[i.filename] if i.filename in new_dex else old.read(i)
                   info = zipfile.ZipInfo(i.filename, i.date_time)
                   info.compress_type = i.compress_type
                   info.external_attr = i.external_attr
@@ -96,7 +126,7 @@ jobs:
                               pad += align
                           info.extra = b"\x35\xd9" + (pad - 4).to_bytes(2, "little") + bytes(pad - 4)
                   z.writestr(info, data)
-          print(f"Patched {dex}")
+          print("Patched " + ", ".join(changed))
           PY
           mkdir -p out
           python3 -I "$RUNNER_TEMP/patch.py" "$GITHUB_WORKSPACE/OnePlusCamera-3.0.69.apk" "$RUNNER_TEMP/apktool.jar" out/OnePlusCamera.apk
