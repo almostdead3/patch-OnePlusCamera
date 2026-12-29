@@ -18,6 +18,11 @@ on:
         type: choice
         options: [mild, medium, "off"]
         default: mild
+      brightness:
+        description: Brightness of mild/medium contrast (ignored when contrast is off)
+        type: choice
+        options: [normal, brighter, darker]
+        default: normal
 
 permissions:
   contents: read
@@ -42,6 +47,7 @@ jobs:
           JPEG_QUALITY: ${{ inputs.jpeg_quality }}
           NOISE_REDUCTION: ${{ inputs.noise_reduction }}
           CONTRAST: ${{ inputs.contrast }}
+          BRIGHTNESS: ${{ inputs.brightness }}
         run: |
           cat > "$RUNNER_TEMP/patch.py" <<'PY'
           import os, pathlib, re, struct, subprocess, sys, tempfile, zipfile
@@ -80,7 +86,9 @@ jobs:
           # Photo tuning, applied to every still capture.
           QUALITY = int(os.environ.get("JPEG_QUALITY") or 100)
           LIGHT_NR = (os.environ.get("NOISE_REDUCTION") or "light") == "light"
-          STRENGTH = {"off": 0.0, "mild": 0.15, "medium": 0.3}[os.environ.get("CONTRAST") or "mild"]
+          STRENGTH = {"off": 0.0, "mild": 0.15, "medium": 0.45}[os.environ.get("CONTRAST") or "mild"]
+          # Below 1.0 lifts shadows and midtones above the standard sRGB curve.
+          LIFT = {"darker": 0.9, "normal": 0.78, "brighter": 0.66}[os.environ.get("BRIGHTNESS") or "normal"]
           BUILDER = "Landroid/hardware/camera2/CaptureRequest$Builder;"
           REQUEST = "Landroid/hardware/camera2/CaptureRequest;"
           KEY = "Landroid/hardware/camera2/CaptureRequest$Key;"
@@ -100,11 +108,12 @@ jobs:
                   code += setting("NOISE_REDUCTION_MODE", 1)  # FAST
               data = ""
               if STRENGTH:
-                  # sRGB gamma with a gentle S-curve on top.
+                  # Lifted sRGB gamma with an S-curve on top.
                   values = []
                   for n in range(32):
                       x = (n / 31) ** 2
                       y = 12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055
+                      y = y ** LIFT
                       y = (1 - STRENGTH) * y + STRENGTH * y * y * (3 - 2 * y)
                       values += [x, min(1.0, max(0.0, y))]
                   words = "".join(f"    0x{struct.unpack('>I', struct.pack('>f', v))[0]:08x}\n" for v in values)
