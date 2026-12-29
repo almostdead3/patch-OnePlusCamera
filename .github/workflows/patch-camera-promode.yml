@@ -18,6 +18,16 @@ on:
         type: choice
         options: [mild, medium, "off"]
         default: "off"
+      exposure:
+        description: Overall photo and viewfinder exposure in EV (lower is darker)
+        type: choice
+        options: ["-0.3", "0", "-0.7", "-1.0"]
+        default: "-0.3"
+      top_buttons:
+        description: Move the top row of buttons down by this many dp
+        type: choice
+        options: ["40", "0", "25", "60"]
+        default: "40"
       brightness:
         description: Brightness of mild/medium contrast (ignored when contrast is off)
         type: choice
@@ -48,6 +58,8 @@ jobs:
           NOISE_REDUCTION: ${{ inputs.noise_reduction }}
           CONTRAST: ${{ inputs.contrast }}
           BRIGHTNESS: ${{ inputs.brightness }}
+          EXPOSURE: ${{ inputs.exposure }}
+          TOP_BUTTONS: ${{ inputs.top_buttons }}
         run: |
           cat > "$RUNNER_TEMP/patch.py" <<'PY'
           import os, pathlib, re, struct, subprocess, sys, tempfile, zipfile
@@ -253,7 +265,41 @@ jobs:
               .end method
               """)
 
-              changed = sorted({dex_of(p) for p in (camera, service, mark[0], saver, effects, panorama)})
+              # Darker or lighter: shift the exposure the app asks for. The app's
+              # own exposure slider still works on top of this.
+              offset = float(os.environ.get("EXPOSURE") or "-0.3")
+              if offset:
+                  bits = struct.unpack(">I", struct.pack(">f", offset))[0]
+                  patch(camera, ".method private applyExposureCompensation(",
+                        re.compile(r"(\n[ \t]*div-float v1, p1, v1\n)"),
+                        lambda m: f"\n    const v2, 0x{bits:08x}\n\n    add-float p1, p1, v2\n" + m[1])
+
+              # Move the top row of buttons down.
+              bar = find("camera/ui/CaptureBar")
+              shift = float(os.environ.get("TOP_BUTTONS") or "40")
+              if shift:
+                  BAR = "Lcom/oneplus/camera/ui/CaptureBar;"
+                  patch(bar, ".method protected onInitialize()V",
+                        re.compile(r"(\n[ \t]*iput-object (v\d+), p0, " + re.escape(BAR) +
+                                   r"->m_CaptureBarActionIconLayout:Landroid/view/View;\n)"),
+                        lambda m: m[1] + f"\n    invoke-static/range {{{m[2]} .. {m[2]}}}, {BAR}->shiftDown(Landroid/view/View;)V\n")
+                  bits = struct.unpack(">I", struct.pack(">f", shift))[0]
+                  bar.write_text(bar.read_text() + f"""
+              .method private static shiftDown(Landroid/view/View;)V
+                  .locals 2
+                  invoke-virtual {{p0}}, Landroid/view/View;->getResources()Landroid/content/res/Resources;
+                  move-result-object v0
+                  invoke-virtual {{v0}}, Landroid/content/res/Resources;->getDisplayMetrics()Landroid/util/DisplayMetrics;
+                  move-result-object v0
+                  iget v0, v0, Landroid/util/DisplayMetrics;->density:F
+                  const v1, 0x{bits:08x}
+                  mul-float/2addr v0, v1
+                  invoke-virtual {{p0, v0}}, Landroid/view/View;->setTranslationY(F)V
+                  return-void
+              .end method
+              """)
+
+              changed = sorted({dex_of(p) for p in (camera, service, mark[0], saver, effects, panorama, bar)})
               run("b", str(tmp / "dec"), "-o", str(tmp / "built.apk"))
               built = zipfile.ZipFile(tmp / "built.apk")
               new_dex = {name: built.read(name) for name in changed}
