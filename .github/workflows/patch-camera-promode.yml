@@ -307,7 +307,29 @@ jobs:
                                    r"->m_SecondLayoutBarContainer:Landroid/widget/RelativeLayout;\n)"),
                         lambda m: m[1] + f"\n    invoke-static/range {{{m[2]} .. {m[2]}}}, {BAR}->shiftDown(Landroid/view/View;)V\n")
 
-              changed = sorted({dex_of(p) for p in (camera, service, mark[0], saver, effects, panorama, bar, menus)})
+              # Mirrored photo: the Poco F1 camera cannot mirror by itself, so the
+              # app hides the switch. Show it, and flip the front photo in software.
+              settings = find("camera/AdvancedSettingsActivity")
+              patch(settings, ".method protected onCreate(Landroid/os/Bundle;)V",
+                    re.compile(r'("IsMirrorSupported"\n[\s\S]*?move-result (v\d+)\n)'),
+                    lambda m: m[1] + f"\n    const/4 {m[2]}, 0x1\n")
+              thread = find("camera/CameraThread")
+              THREAD = "Lcom/oneplus/camera/CameraThread;"
+              EVENT = "Lcom/oneplus/camera/CameraCaptureEventArgs;"
+              patch(thread, ".method private onPictureReceived(Lcom/oneplus/camera/CameraCaptureEventArgs;)V",
+                    re.compile(r"(\n[ \t]*const/4 v5, 0x1\n)"),
+                    lambda m: m[1] + f"""
+                  iget-object v0, p0, {THREAD}->m_PhotoCaptureHandle:{THREAD[:-1]}$PhotoCaptureHandle;
+                  invoke-virtual {{p1}}, {EVENT}->getPictureFormat()I
+                  move-result v1
+                  invoke-virtual {{p1}}, {EVENT}->getPicturePlanes()[Lcom/oneplus/camera/media/ImagePlane;
+                  move-result-object v2
+                  invoke-static {{v0, v1, v2}}, Lcom/oneplus/camera/MirrorHelper;->apply(Lcom/oneplus/camera/CaptureHandle;I[Lcom/oneplus/camera/media/ImagePlane;)V
+              """)
+              helper = pathlib.Path(stock).parent / "mirror" / "MirrorHelper.smali"
+              (thread.parent / "MirrorHelper.smali").write_text(helper.read_text())
+
+              changed = sorted({dex_of(p) for p in (camera, service, mark[0], saver, effects, panorama, bar, menus, settings, thread)})
               run("b", str(tmp / "dec"), "-o", str(tmp / "built.apk"))
               built = zipfile.ZipFile(tmp / "built.apk")
               new_dex = {name: built.read(name) for name in changed}
