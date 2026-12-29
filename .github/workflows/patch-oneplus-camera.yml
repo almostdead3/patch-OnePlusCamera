@@ -120,8 +120,25 @@ jobs:
           mkdir -p out
           python3 -I "$RUNNER_TEMP/patch.py" "$GITHUB_WORKSPACE/OnePlusCamera.apk" "$RUNNER_TEMP/apktool.jar" out/OnePlusCamera.apk
 
+      - name: Sign for normal installation
+        run: |
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          # New throwaway key each run: uninstall the old build before installing.
+          keytool -genkeypair -keystore "$RUNNER_TEMP/key.jks" -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Patched Camera"
+          "$BT/zipalign" -f -p 4 out/OnePlusCamera.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/key.jks" --ks-pass pass:android \
+            --key-pass pass:android --out out/OnePlusCamera-signed.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose out/OnePlusCamera-signed.apk
+
       - uses: actions/upload-artifact@v4
         with:
           name: OnePlusCamera-patched
           path: out/OnePlusCamera.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OnePlusCamera-signed
+          path: out/OnePlusCamera-signed.apk
           if-no-files-found: error
