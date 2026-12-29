@@ -21,13 +21,13 @@ on:
       exposure:
         description: Overall photo and viewfinder exposure in EV (lower is darker)
         type: choice
-        options: ["-0.3", "0", "-0.7", "-1.0"]
+        options: ["-0.3", "0", "-0.7", "-1.0", "-1.3", "-1.7", "-2.0"]
         default: "-0.3"
       top_buttons:
         description: Move the top row of buttons down by this many dp
         type: choice
-        options: ["40", "0", "25", "60"]
-        default: "40"
+        options: ["30", "0", "20", "40", "60"]
+        default: "30"
       brightness:
         description: Brightness of mild/medium contrast (ignored when contrast is off)
         type: choice
@@ -276,7 +276,7 @@ jobs:
 
               # Move the top row of buttons down.
               bar = find("camera/ui/CaptureBar")
-              shift = float(os.environ.get("TOP_BUTTONS") or "40")
+              shift = float(os.environ.get("TOP_BUTTONS") or "30")
               if shift:
                   BAR = "Lcom/oneplus/camera/ui/CaptureBar;"
                   patch(bar, ".method protected onInitialize()V",
@@ -285,7 +285,7 @@ jobs:
                         lambda m: m[1] + f"\n    invoke-static/range {{{m[2]} .. {m[2]}}}, {BAR}->shiftDown(Landroid/view/View;)V\n")
                   bits = struct.unpack(">I", struct.pack(">f", shift))[0]
                   bar.write_text(bar.read_text() + f"""
-              .method private static shiftDown(Landroid/view/View;)V
+              .method public static shiftDown(Landroid/view/View;)V
                   .locals 2
                   invoke-virtual {{p0}}, Landroid/view/View;->getResources()Landroid/content/res/Resources;
                   move-result-object v0
@@ -299,7 +299,15 @@ jobs:
               .end method
               """)
 
-              changed = sorted({dex_of(p) for p in (camera, service, mark[0], saver, effects, panorama, bar)})
+              # The menus those buttons open are a separate view: move it too.
+              menus = find("camera/ui/SecondLayerBarImpl")
+              if shift:
+                  patch(menus, ".method protected onInitialize()V",
+                        re.compile(r"(\n[ \t]*iput-object (v\d+), p0, Lcom/oneplus/camera/ui/SecondLayerBarImpl;"
+                                   r"->m_SecondLayoutBarContainer:Landroid/widget/RelativeLayout;\n)"),
+                        lambda m: m[1] + f"\n    invoke-static/range {{{m[2]} .. {m[2]}}}, {BAR}->shiftDown(Landroid/view/View;)V\n")
+
+              changed = sorted({dex_of(p) for p in (camera, service, mark[0], saver, effects, panorama, bar, menus)})
               run("b", str(tmp / "dec"), "-o", str(tmp / "built.apk"))
               built = zipfile.ZipFile(tmp / "built.apk")
               new_dex = {name: built.read(name) for name in changed}
