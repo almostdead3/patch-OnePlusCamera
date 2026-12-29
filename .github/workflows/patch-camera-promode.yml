@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       jpeg_quality:
-        description: JPEG quality (stock is 90)
+        description: JPEG quality for all saved photos (stock is 90)
         type: choice
-        options: ["97", "100", "90"]
-        default: "97"
+        options: ["100", "97", "90"]
+        default: "100"
       noise_reduction:
         description: Noise reduction (light keeps more detail, more grain)
         type: choice
@@ -78,7 +78,7 @@ jobs:
           """
 
           # Photo tuning, applied to every still capture.
-          QUALITY = int(os.environ.get("JPEG_QUALITY") or 97)
+          QUALITY = int(os.environ.get("JPEG_QUALITY") or 100)
           LIGHT_NR = (os.environ.get("NOISE_REDUCTION") or "light") == "light"
           STRENGTH = {"off": 0.0, "mild": 0.15, "medium": 0.3}[os.environ.get("CONTRAST") or "mild"]
           BUILDER = "Landroid/hardware/camera2/CaptureRequest$Builder;"
@@ -193,7 +193,35 @@ jobs:
                     re.compile(r"(Bitmap\$CompressFormat;->JPEG:[^\n]*\n(?:\s*\.line \d+\n)?\s*const/16 v\d+, )0x5a\b"),
                     lambda m: m[1] + hex(QUALITY))
 
-              changed = sorted({dex_of(camera), dex_of(service), dex_of(mark[0])})
+              # Every other place that saves a photo at 90: normal saving (e.g.
+              # mirrored selfies), filter/effect processing and panorama.
+              def raise_quality(path, method, registers):
+                  text = path.read_text()
+                  start = re.search(r"\.method [^\n]* " + method + r"\(", text)
+                  if not start:
+                      sys.exit(f"{method} not found in {path.name}")
+                  end = text.find(".end method", start.start())
+                  body, count = re.subn(
+                      r"(const/16 (?:" + "|".join(registers) + r"), )0x5a\b",
+                      lambda m: m[1] + hex(QUALITY), text[start.start():end])
+                  if count != len(registers) and count != 2 * len(set(registers)):
+                      sys.exit(f"unexpected quality count {count} in {path.name} {method}")
+                  path.write_text(text[:start.start()] + body + text[end:])
+
+              def find(relative):
+                  found = list((tmp / "dec").glob(f"smali*/com/oneplus/{relative}.smali"))
+                  if len(found) != 1:
+                      sys.exit(f"{relative}.smali not found")
+                  return found[0]
+
+              saver = find("camera/io/PhotoSaveTask")
+              effects = find("media/ImageProcessTask")
+              panorama = find("camera/panorama/PanoramaController$PanoramaPhotoSaveTask")
+              raise_quality(saver, "onSaveToFile", ["v21"])
+              raise_quality(effects, "compressToJpeg", ["v3"])
+              raise_quality(panorama, "prepareConvertedImage", ["v6", "v7"])
+
+              changed = sorted({dex_of(p) for p in (camera, service, mark[0], saver, effects, panorama)})
               run("b", str(tmp / "dec"), "-o", str(tmp / "built.apk"))
               built = zipfile.ZipFile(tmp / "built.apk")
               new_dex = {name: built.read(name) for name in changed}
